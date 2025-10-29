@@ -98,6 +98,13 @@ const MeetingTypeList = () => {
         className="bg-yellow-1"
         handleClick={() => router.push('/recordings')}
       />
+      <HomeCard
+        img="/icons/schedule.svg"
+        title="AI Summaries"
+        description="View AI-generated summaries"
+        className="bg-emerald-500"
+        handleClick={() => router.push('/summaries')}
+      />
 
       {!callDetail ? (
         <MeetingModal

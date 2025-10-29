@@ -80,6 +80,58 @@ If you're getting started and need assistance or face any bugs, join our active 
 
 and many more, including code architecture and reusability. 
 
+## 🧠 AI Recording, Transcription and Summarization (Self-hosted)
+
+This project includes an optional Python backend (`zoom-clone/backend/server.py`) that:
+- accepts uploaded meeting recordings
+- transcribes with Whisper (open-source)
+- summarizes with a local Hugging Face model
+- generates a PDF report
+- optionally uploads the PDF to Google Drive (service account)
+- persists summaries to SQLite and exposes list/fetch endpoints
+
+### Backend Setup
+
+Requirements:
+- Python 3.10+
+- ffmpeg installed and on PATH
+
+Install dependencies:
+```bash
+cd zoom-clone/backend
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
+pip install -r requirements.txt
+```
+
+Run the server:
+```bash
+python server.py
+```
+
+Environment variables (optional):
+- `GOOGLE_SERVICE_ACCOUNT_JSON` = absolute path to your service account json (for Google Drive uploads)
+
+Endpoints:
+- `POST /upload` (multipart form: file, lang) → returns `{ transcription, summary, pdf_url }`
+- `GET /download/:filename` → downloads generated PDF
+- `POST /save-summary` (JSON: { title?, transcription, summary, pdf_url }) → saves to SQLite
+- `GET /summaries` → list summaries
+- `GET /summaries/:id` → fetch a summary
+- `POST /upload-to-drive` (JSON: { filename }) → upload a generated PDF to Drive (service account)
+
+### Frontend Integration
+
+Set env var in Next.js for backend base URL:
+
+```
+NEXT_PUBLIC_BACKEND_URL=http://localhost:5000
+```
+
+In-call recording is started automatically on join. Stopping the recording (or leaving) uploads the file to the backend, shows a post-meeting modal with actions: Save as PDF, Save to dashboard, Upload to Google Drive.
+
+Recorded summaries appear under Home → Recordings.
+
 ## <a name="quick-start">🤸 Quick Start</a>
 
 Follow these steps to set up the project locally on your machine.

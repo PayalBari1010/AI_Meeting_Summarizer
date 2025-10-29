@@ -35,13 +35,26 @@ const MeetingSetup = ({
   const [isMicCamToggled, setIsMicCamToggled] = useState(false);
 
   useEffect(() => {
-    if (isMicCamToggled) {
-      call.camera.disable();
-      call.microphone.disable();
-    } else {
-      call.camera.enable();
-      call.microphone.enable();
-    }
+    const handleMediaAccess = async () => {
+      try {
+        if (isMicCamToggled) {
+          call.camera.disable();
+          call.microphone.disable();
+        } else {
+          // Request permissions first before enabling
+          await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+          call.camera.enable();
+          call.microphone.enable();
+        }
+      } catch (error) {
+        console.warn('Media access denied, joining with disabled camera/mic:', error);
+        call.camera.disable();
+        call.microphone.disable();
+        setIsMicCamToggled(true);
+      }
+    };
+    
+    handleMediaAccess();
   }, [isMicCamToggled, call.camera, call.microphone]);
 
   if (callTimeNotArrived)
