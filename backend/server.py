@@ -1,36 +1,29 @@
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
+from dotenv import load_dotenv
 import os
+import cloudinary
+import cloudinary.uploader
+import traceback
 import tempfile
 import whisper
-from transformers import pipeline
-from deep_translator import GoogleTranslator
-from reportlab.lib.pagesizes import A4
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
-from reportlab.lib.styles import getSampleStyleSheet
-# MoviePy is optional; quiet static checkers if missing
-try:
-    from moviepy.editor import VideoFileClip  # pyright: ignore[reportMissingImports]
-    HAS_MOVIEPY = True
-except Exception:
-    HAS_MOVIEPY = False
+import shutil
 import subprocess
 import datetime
 import torch
 import sqlite3
-from typing import Optional
-
-try:
-    # Optional: Google Drive upload via service account
-    from pydrive2.auth import GoogleAuth  # pyright: ignore[reportMissingImports]
-    from pydrive2.drive import GoogleDrive  # pyright: ignore[reportMissingImports]
-    HAS_PYDRIVE2 = True
-except Exception:
-    HAS_PYDRIVE2 = False
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
+from reportlab.lib.styles import getSampleStyleSheet
+from transformers import pipeline
+from deep_translator import GoogleTranslator
 
 # ======================= #
 # 1️⃣ INITIAL SETUP
 # ======================= #
+load_dotenv()
 app = Flask(__name__)
 CORS(app)
 UPLOAD_FOLDER = "uploads"
@@ -43,165 +36,143 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 print("✅ Device:", device)
 
 # ======================= #
-# 2️⃣ LOAD LOCAL MODELS
+# 2️⃣ LOAD MODELS
 # ======================= #
 print("⏳ Loading models...")
-asr_model = whisper.load_model("tiny")
+asr_model = whisper.load_model("medium")   # multilingual Whisper model
 summarizer = pipeline("summarization", model="facebook/bart-large-cnn")
 print("✅ Models loaded successfully!")
 
 # ======================= #
-# 3️⃣ HELPERS
+# 3️⃣ DATABASE INIT
 # ======================= #
 def init_db():
     conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS summaries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT,
-                created_at TEXT NOT NULL,
-                transcription TEXT NOT NULL,
-                key_points TEXT NOT NULL,
-                key_decisions TEXT NOT NULL,
-                task_assignments TEXT NOT NULL,
-                pdf_filename TEXT NOT NULL
-            )
-            """
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS summaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT,
+            created_at TEXT NOT NULL,
+            transcription TEXT NOT NULL,
+            key_points TEXT NOT NULL,
+            key_decisions TEXT NOT NULL,
+            task_assignments TEXT NOT NULL,
+            pdf_filename TEXT NOT NULL
         )
-        conn.commit()
-    finally:
-        conn.close()
-
+    """)
+    conn.commit()
+    conn.close()
 init_db()
-def extract_audio(video_path):
-    """Extract or compress audio from a video for Whisper."""
-    if HAS_MOVIEPY and video_path.lower().endswith((".mp4", ".mkv", ".mov", ".avi")):
-        try:
-            clip = VideoFileClip(video_path)
-            compressed_path = tempfile.mktemp(suffix=".mp4")
-            clip.write_videofile(compressed_path, bitrate="800k", audio_codec="aac", verbose=False, logger=None)
-            video_path = compressed_path
-        except Exception:
-            # If moviepy fails, fall back to direct ffmpeg extraction
-            pass
 
+# ======================= #
+# 4️⃣ HELPERS
+# ======================= #
+def extract_audio(video_path):
     audio_path = tempfile.mktemp(suffix=".mp3")
     cmd = ["ffmpeg", "-i", video_path, "-vn", "-acodec", "libmp3lame", "-ar", "44100", "-ac", "2", audio_path]
     subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return audio_path
 
+def safe_summarize(text, max_length=180, min_length=60):
+    words = text.split()
+    if len(words) < 20:
+        return text
+    try:
+        return summarizer(text, max_length=max_length, min_length=min_length, do_sample=False)[0]['summary_text']
+    except Exception as e:
+        return f"⚠️ Summarization failed: {e}"
 
-def chunk_text(text, max_tokens=700):
+def chunk_text(text, max_tokens=600):
     words = text.split()
     return [" ".join(words[i:i + max_tokens]) for i in range(0, len(words), max_tokens)]
 
-
 def structured_summary(text):
-    key_points = summarizer(text, max_length=120, min_length=40, do_sample=False)[0]['summary_text']
-    key_decisions = summarizer("Decisions made: " + text, max_length=80, min_length=20, do_sample=False)[0]['summary_text']
-    task_assignments = summarizer("Tasks assigned: " + text, max_length=80, min_length=20, do_sample=False)[0]['summary_text']
-
+    abstract = safe_summarize("Abstract of meeting: " + text, max_length=200, min_length=60)
+    key_points = safe_summarize("Key points: " + text, max_length=150, min_length=50)
+    key_decisions = safe_summarize("Decisions made: " + text, max_length=100, min_length=30)
+    task_assignments = safe_summarize("Tasks assigned: " + text, max_length=100, min_length=30)
     return {
+        "Abstract": abstract,
         "Key Points": key_points,
         "Key Decisions": key_decisions,
         "Task Assignments": task_assignments
     }
 
+def translate_summary(summary_dict, lang):
+    translated = {}
+    for k, v in summary_dict.items():
+        translated[k] = GoogleTranslator(source='en', target=lang).translate(v)
+    return translated
 
 def create_pdf(transcription, summary_dict):
     pdf_path = tempfile.mktemp(suffix=".pdf")
     doc = SimpleDocTemplate(pdf_path, pagesize=A4)
     styles = getSampleStyleSheet()
-    story = []
+    title_style = styles['Title']
+    normal_style = styles['Normal']
+    h2_style = styles['Heading2']
 
-    # Page 1: Transcription
-    story.append(Paragraph("Meeting Transcription", styles['Title']))
+    story = []
+    story.append(Paragraph("Meeting Transcription", title_style))
     story.append(Spacer(1, 12))
     for line in transcription.split("\n"):
-        story.append(Paragraph(line, styles['Normal']))
+        story.append(Paragraph(line, normal_style))
     story.append(PageBreak())
 
-    # Page 2: Structured Summary
-    story.append(Paragraph("Meeting Summary", styles['Title']))
+    story.append(Paragraph("Meeting Summary", title_style))
     story.append(Spacer(1, 12))
     for section, content in summary_dict.items():
-        story.append(Paragraph(f"<b>{section}</b>", styles['Heading2']))
-        story.append(Paragraph(content, styles['Normal']))
-        story.append(Spacer(1, 12))
+        story.append(Paragraph(f"<b>{section}</b>", h2_style))
+        story.append(Paragraph(content, normal_style))
+        story.append(Spacer(1, 10))
 
     doc.build(story)
     return pdf_path
 
 # ======================= #
-# 4️⃣ MAIN SUMMARIZER FUNCTION
+# 5️⃣ MAIN FUNCTION
 # ======================= #
 def summarize_meeting(file_path, target_lang="en"):
-    # Step 1: Extract audio if video
-    ext = os.path.splitext(file_path)[1].lower()
-    if ext in [".mp4", ".mkv", ".mov", ".avi"]:
+    if file_path.lower().endswith((".mp4", ".mkv", ".mov", ".avi")):
         file_path = extract_audio(file_path)
 
-    # Step 2: Transcription
-    print("🔍 Transcribing speech...")
-    result = asr_model.transcribe(file_path, verbose=False)
+    print("🔍 Transcribing...")
+    result = asr_model.transcribe(file_path)
+    transcription = "\n".join([f"Speaker {i%2+1}: {seg['text'].strip()}" for i, seg in enumerate(result["segments"])])
 
-    # Simulate speakers (alternate)
-    transcription_lines = []
-    speaker_id = 1
-    for seg in result["segments"]:
-        text = seg["text"].strip()
-        transcription_lines.append(f"Speaker {speaker_id}: {text}")
-        speaker_id = 2 if speaker_id == 1 else 1
-
-    transcription_text = "\n".join(transcription_lines)
-
-    # Step 3: Summarization
     print("✂️ Summarizing transcript...")
-    chunks = chunk_text(transcription_text)
-    summaries = []
-    for chunk in chunks:
-        summary = summarizer(chunk, max_length=100, min_length=25, do_sample=False)[0]['summary_text']
-        summaries.append(summary)
-    final_summary = " ".join(summaries)
-    summary_dict = structured_summary(final_summary)
+    chunks = chunk_text(transcription)
+    summaries = [safe_summarize(chunk) for chunk in chunks]
+    final_text = " ".join(summaries)
+    summary_dict = structured_summary(final_text)
 
-    # Step 4: Optional Translation
-    if target_lang != "en":
-        print(f"🌍 Translating summary to {target_lang}...")
-        try:
-            for key in summary_dict:
-                summary_dict[key] = GoogleTranslator(source='auto', target=target_lang).translate(summary_dict[key])
-            transcription_text = GoogleTranslator(source='auto', target=target_lang).translate(transcription_text)
-        except Exception as e:
-            transcription_text += f"\n⚠️ Translation failed: {e}"
+    # 🌍 Translation step
+    supported_langs = {"en":"English","hi":"Hindi","mr":"Marathi","es":"Spanish","fr":"French","ru":"Russian"}
+    if target_lang in supported_langs and target_lang != "en":
+        print(f"🌍 Translating to {supported_langs[target_lang]}...")
+        summary_dict = translate_summary(summary_dict, target_lang)
+        transcription = GoogleTranslator(source='en', target=target_lang).translate(transcription)
 
-    # Step 5: PDF generation
     pdf_filename = f"meeting_summary_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
     pdf_path = os.path.join(SUMMARY_FOLDER, pdf_filename)
-    temp_pdf = create_pdf(transcription_text, summary_dict)
-    os.replace(temp_pdf, pdf_path)
-
-    return transcription_text, summary_dict, pdf_filename
+    temp_pdf = create_pdf(transcription, summary_dict)
+    shutil.copy(temp_pdf, pdf_path)
+    return transcription, summary_dict, pdf_filename
 
 # ======================= #
-# 5️⃣ FLASK ROUTES
+# 6️⃣ FLASK ROUTES
 # ======================= #
 @app.route('/upload', methods=['POST'])
 def upload_recording():
-    """Handles meeting recording upload and returns summary & PDF."""
-    if 'file' not in request.files:
-        return jsonify({"error": "No file provided"}), 400
-
-    file = request.files['file']
-    target_lang = request.form.get("lang", "en")
+    file = request.files.get('file')
+    if not file:
+        return jsonify({"error": "No file uploaded"}), 400
+    lang = request.form.get("lang", "en")
     save_path = os.path.join(UPLOAD_FOLDER, file.filename)
     file.save(save_path)
-
     try:
-        transcription, summary_dict, pdf_filename = summarize_meeting(save_path, target_lang)
+        transcription, summary_dict, pdf_filename = summarize_meeting(save_path, lang)
         return jsonify({
             "status": "success",
             "transcription": transcription,
@@ -209,151 +180,36 @@ def upload_recording():
             "pdf_url": f"/download/{pdf_filename}"
         })
     except Exception as e:
+        print(traceback.format_exc())
         return jsonify({"error": str(e)}), 500
 
-
-@app.route('/download/<filename>', methods=['GET'])
+@app.route('/download/<filename>')
 def download_summary(filename):
-    """Allows summary PDF download."""
-    file_path = os.path.join(SUMMARY_FOLDER, filename)
-    if not os.path.exists(file_path):
+    path = os.path.join(SUMMARY_FOLDER, filename)
+    if not os.path.exists(path):
         return jsonify({"error": "File not found"}), 404
-    return send_file(file_path, as_attachment=True)
-
-
-@app.route('/save-summary', methods=['POST'])
-def save_summary():
-    """Persist a summary/transcript and return the saved record id."""
-    data = request.get_json(silent=True) or {}
-    title = data.get("title") or f"Meeting {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
-    transcription = data.get("transcription")
-    summary = data.get("summary") or {}
-    pdf_url = data.get("pdf_url")
-
-    if not transcription or not summary or not isinstance(summary, dict) or not pdf_url:
-        return jsonify({"error": "Missing transcription, summary or pdf_url"}), 400
-
-    pdf_filename = os.path.basename(pdf_url.replace("/download/", ""))
-
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO summaries (title, created_at, transcription, key_points, key_decisions, task_assignments, pdf_filename)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                title,
-                datetime.datetime.utcnow().isoformat(timespec='seconds') + 'Z',
-                transcription,
-                summary.get("Key Points", ""),
-                summary.get("Key Decisions", ""),
-                summary.get("Task Assignments", ""),
-                pdf_filename,
-            ),
-        )
-        conn.commit()
-        new_id = cur.lastrowid
-    finally:
-        conn.close()
-
-    return jsonify({"status": "success", "id": new_id})
-
-
-@app.route('/summaries', methods=['GET'])
-def list_summaries():
-    """List saved summaries (lightweight)."""
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT id, title, created_at, pdf_filename FROM summaries ORDER BY id DESC")
-        rows = cur.fetchall()
-    finally:
-        conn.close()
-    items = [
-        {
-            "id": r[0],
-            "title": r[1],
-            "created_at": r[2],
-            "pdf_url": f"/download/{r[3]}",
-        }
-        for r in rows
-    ]
-    return jsonify({"items": items})
-
-
-@app.route('/summaries/<int:item_id>', methods=['GET'])
-def get_summary(item_id: int):
-    """Fetch a saved summary with full details."""
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, title, created_at, transcription, key_points, key_decisions, task_assignments, pdf_filename FROM summaries WHERE id = ?",
-            (item_id,),
-        )
-        row = cur.fetchone()
-    finally:
-        conn.close()
-    if not row:
-        return jsonify({"error": "Not found"}), 404
-    return jsonify({
-        "id": row[0],
-        "title": row[1],
-        "created_at": row[2],
-        "transcription": row[3],
-        "summary": {
-            "Key Points": row[4],
-            "Key Decisions": row[5],
-            "Task Assignments": row[6],
-        },
-        "pdf_url": f"/download/{row[7]}",
-    })
-
-
-@app.route('/upload-to-drive', methods=['POST'])
-def upload_to_drive():
-    """Upload a generated PDF to Google Drive using a service account.
-
-    Requires environment variable GOOGLE_SERVICE_ACCOUNT_JSON pointing to the JSON key file.
-    """
-    if not HAS_PYDRIVE2:
-        return jsonify({"error": "pydrive2 not installed on server"}), 400
-
-    filename = request.json.get("filename") if request.is_json else request.form.get("filename")
-    if not filename:
-        return jsonify({"error": "filename is required"}), 400
-    pdf_path = os.path.join(SUMMARY_FOLDER, os.path.basename(filename))
-    if not os.path.exists(pdf_path):
-        return jsonify({"error": "File not found"}), 404
-
-    sa_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
-    if not sa_json or not os.path.exists(sa_json):
-        return jsonify({"error": "Service account JSON not configured"}), 400
-
-    gauth = GoogleAuth()
-    gauth.settings["service_config"] = {"client_json_file_path": sa_json}
-    try:
-        gauth.ServiceAuth()
-        drive = GoogleDrive(gauth)
-        gfile = drive.CreateFile({"title": os.path.basename(pdf_path)})
-        gfile.SetContentFile(pdf_path)
-        gfile.Upload()
-        gfile.FetchMetadata(fields='id, webViewLink, webContentLink, title')
-        return jsonify({
-            "status": "success",
-            "id": gfile["id"],
-            "title": gfile.get("title"),
-            "webViewLink": gfile.get("webViewLink"),
-            "webContentLink": gfile.get("webContentLink"),
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
+    return send_file(path, as_attachment=True)
 
 # ======================= #
-# 6️⃣ RUN SERVER
+# 7️⃣ CLOUDINARY UPLOAD
+# ======================= #
+cloudinary.config(
+    cloud_name=os.getenv("CLOUD_NAME"),
+    api_key=os.getenv("CLOUD_API_KEY"),
+    api_secret=os.getenv("CLOUD_API_SECRET")
+)
+
+@app.route('/upload-to-cloud', methods=['POST'])
+def upload_to_cloud():
+    filename = request.form.get("filename")
+    pdf_path = os.path.join(SUMMARY_FOLDER, filename)
+    if not os.path.exists(pdf_path):
+        return jsonify({"error": "File not found"}), 404
+    res = cloudinary.uploader.upload(pdf_path, resource_type="raw")
+    return jsonify({"status": "success", "url": res["secure_url"]})
+
+# ======================= #
+# 8️⃣ RUN SERVER
 # ======================= #
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
